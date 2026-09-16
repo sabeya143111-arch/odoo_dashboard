@@ -2105,9 +2105,28 @@ def fetch_all_data(codes_tuple, exact=False, need_branch=False,
             return R
         uid=auth_r["uid"];u=cfg["url"];db=cfg["db"];ak=cfg["api_key"]
         try:
+            # Force full multi-company visibility. Without this, Odoo's
+            # default company-based record rules use the API user's single
+            # active company as context, so internal locations belonging to
+            # OTHER companies in the same multi-brand DB (e.g. a sub-brand
+            # like "B204- بلو براند") get silently dropped from location/
+            # quant searches — even though the warehouse record itself was
+            # still visible. That's exactly why B204 showed a real 14-unit
+            # on-hand qty in Odoo but 0 in our branch matrix (the qty fell
+            # into "Unassigned/Other" instead, since its location never
+            # came back from our search at all). Passing every company id
+            # explicitly removes that silent filtering.
+            try:
+                _companies = _x(u,db,uid,ak,"res.company","search_read",[[]],
+                                 {"fields":["id"],"limit":1000})
+                _company_ids = [c["id"] for c in (_companies or [])]
+            except Exception:
+                _company_ids = []
+            _ctx = {"allowed_company_ids": _company_ids} if _company_ids else {}
+
             prods = _x(u,db,uid,ak,"product.product","search_read",[dom],
                        {"fields":["id","display_name","default_code","list_price"],
-                        "limit":2000,"order":"default_code asc"})
+                        "limit":2000,"order":"default_code asc","context":_ctx})
             if not prods:
                 R["total"].append({CS:sn,CM:"—",CPR:"Not found",CP:0.0,CQ:0,"_status":"NOT_FOUND"})
                 return R
@@ -2117,7 +2136,7 @@ def fetch_all_data(codes_tuple, exact=False, need_branch=False,
             # Use stock.quant for accurate qty across ALL internal locations
             _all_locs = _x(u,db,uid,ak,"stock.location","search_read",
                           [[["usage","=","internal"],["active","=",True]]],
-                          {"fields":["id"],"limit":10000})
+                          {"fields":["id"],"limit":10000,"context":_ctx})
             _loc_ids_all = [l["id"] for l in (_all_locs or [])]
             _qty_map = {}  # pid → total qty
             if _loc_ids_all:
@@ -2125,7 +2144,7 @@ def fetch_all_data(codes_tuple, exact=False, need_branch=False,
                              [[["product_id","in",pids],
                                ["location_id","in",_loc_ids_all],
                                ["quantity",">",0]]],
-                             {"fields":["product_id","quantity"],"limit":50000})
+                             {"fields":["product_id","quantity"],"limit":50000,"context":_ctx})
                 for _q in (_qs_all or []):
                     _pid = _q["product_id"][0] if isinstance(_q.get("product_id"),list) else _q.get("product_id")
                     _qty_map[_pid] = _qty_map.get(_pid,0) + float(_q.get("quantity") or 0)
@@ -2144,7 +2163,8 @@ def fetch_all_data(codes_tuple, exact=False, need_branch=False,
                 # (C2-01-01, C2-01-02...) — those must roll up into the branch,
                 # not appear as separate fake branches.
                 whs = _x(u,db,uid,ak,"stock.warehouse","search_read",[[]],
-                          {"fields":["id","name","lot_stock_id","view_location_id"],"limit":1000})
+                          {"fields":["id","name","lot_stock_id","view_location_id"],
+                           "limit":1000,"context":_ctx})
                 roots = {}  # root_location_id -> branch display name
                 for w in (whs or []):
                     # Prefer the warehouse's TOP-LEVEL view_location_id as the
@@ -2180,7 +2200,7 @@ def fetch_all_data(codes_tuple, exact=False, need_branch=False,
                                        [[["id","child_of",rid],
                                          ["usage","=","internal"],
                                          ["active","=",True]]],
-                                       {"fields":["id"],"limit":5000})
+                                       {"fields":["id"],"limit":5000,"context":_ctx})
                             return rid,[l["id"] for l in (_locs or [])]
                         except Exception:
                             return rid,[]
@@ -2217,7 +2237,8 @@ def fetch_all_data(codes_tuple, exact=False, need_branch=False,
                     # internal location as its own branch (old behavior)
                     all_locs = _x(u,db,uid,ak,"stock.location","search_read",
                                   [[["usage","=","internal"],["active","=",True]]],
-                                  {"fields":["id","display_name"],"limit":20000}) or []
+                                  {"fields":["id","display_name"],"limit":20000,
+                                   "context":_ctx}) or []
                     roots = {l["id"]: l.get("display_name") or str(l["id"]) for l in all_locs}
                     loc_to_branch = {l["id"]: l["id"] for l in all_locs}
 
@@ -2226,7 +2247,8 @@ def fetch_all_data(codes_tuple, exact=False, need_branch=False,
                 qs = _x(u,db,uid,ak,"stock.quant","search_read",
                         [[["product_id","in",pids],
                           ["location_id","in",loc_ids]]],
-                        {"fields":["product_id","location_id","quantity"],"limit":200000}) if loc_ids else []
+                        {"fields":["product_id","location_id","quantity"],
+                         "limit":200000,"context":_ctx}) if loc_ids else []
 
                 # Sum quantity per (product, BRANCH) — rolling up any bin/rack
                 # sub-location into its parent branch
