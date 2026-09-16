@@ -2157,6 +2157,7 @@ def fetch_all_data(codes_tuple, exact=False, need_branch=False,
                     CQ:int(_qty_map.get(p["id"],0)),
                     "_status":"OK"})
             if need_branch:
+              try:
                 # A "branch" = one warehouse's main stock location, NOT every
                 # internal bin/rack under it. Some companies (e.g. Different
                 # Clothes) split a branch into many sub-locations
@@ -2188,34 +2189,47 @@ def fetch_all_data(codes_tuple, exact=False, need_branch=False,
                 loc_to_branch = {}
                 if roots:
                     # Resolve every internal location to its warehouse root by
-                    # walking the REAL parent_id chain ourselves in memory,
-                    # instead of asking Odoo's "child_of" operator to do it
-                    # server-side. Two earlier approaches each had a blind
-                    # spot: parent_path string matching wasn't coming back
-                    # reliably over XML-RPC (caused every branch to show 0),
-                    # and child_of — while usually fine — still missed some
-                    # locations in practice (e.g. La Rouche's own branches
-                    # landing in "Unassigned" despite the location genuinely
-                    # sitting under a registered warehouse). Fetching every
-                    # location's parent_id ONCE and walking it by hand has no
-                    # dependency on how any particular Odoo domain operator
-                    # resolves company visibility or hierarchy edge cases.
-                    _all_locs_any = _x(u,db,uid,ak,"stock.location","search_read",
-                                        [[]],
-                                        {"fields":["id","parent_id"],"limit":50000,
-                                         "context":_ctx}) or []
-                    _parent_map = {}
-                    for _l in _all_locs_any:
-                        _pid = _l.get("parent_id")
-                        _parent_map[_l["id"]] = (_pid[0] if isinstance(_pid,list) and _pid else None)
-
+                    # walking the REAL parent_id chain ourselves, in small
+                    # targeted batches — NOT by fetching every stock.location
+                    # record in the database in one shot. An earlier version
+                    # of this fix did fetch everything in one unfiltered call
+                    # (all companies, all usage types) and that request was
+                    # big enough to time out on some of these Odoo instances,
+                    # which killed branch data for EVERY system at once (the
+                    # whole _one() call fails and only "Total Stock" is left).
+                    # Walking upward in small batches — starting from just the
+                    # known internal leaf locations and fetching only their
+                    # ancestors, a level at a time — keeps every request small
+                    # regardless of how big the full location table is.
                     _root_id_set = set(rid for rid in roots.keys() if isinstance(rid,int))
+                    _parent_map = {}
+                    _frontier = set(_loc_ids_all)
+                    for _hop in range(30):  # generous depth guard
+                        _to_fetch = [i for i in _frontier if i not in _parent_map]
+                        if not _to_fetch:
+                            break
+                        _batch = _x(u,db,uid,ak,"stock.location","search_read",
+                                    [[["id","in",_to_fetch]]],
+                                    {"fields":["id","parent_id"],"limit":len(_to_fetch),
+                                     "context":_ctx}) or []
+                        _next_frontier = set()
+                        for _l in _batch:
+                            _pid = _l.get("parent_id")
+                            _pid = _pid[0] if isinstance(_pid,list) and _pid else None
+                            _parent_map[_l["id"]] = _pid
+                            if (_pid is not None and _pid not in _parent_map
+                                    and _pid not in _root_id_set):
+                                _next_frontier.add(_pid)
+                        if not _next_frontier:
+                            break
+                        _frontier = _next_frontier
+
                     _resolve_cache = {}
                     def _resolve_root(lid):
                         if lid in _resolve_cache:
                             return _resolve_cache[lid]
                         seen_chain, cur = [], lid
-                        for _hop in range(50):  # generous depth guard
+                        for _hop in range(30):
                             if cur in _root_id_set:
                                 for c in seen_chain: _resolve_cache[c] = cur
                                 _resolve_cache[lid] = cur
@@ -2300,6 +2314,13 @@ def fetch_all_data(codes_tuple, exact=False, need_branch=False,
                             CPR:_name,
                             CP:_price,
                             CQ:int(_qty_by_pl.get((pid,lid),0)),"_status":"OK"})
+              except Exception:
+                # Branch computation failed for this system (e.g. a slow/
+                # huge location tree, or a transient RPC hiccup) — don't
+                # let it take down Total Stock, which already succeeded
+                # above. Branch Stock just won't have rows for this one
+                # system instead of blowing up the whole result.
+                pass
             if need_transfers:
                 mvs = _x(u,db,uid,ak,"stock.move","search_read",
                          [[["product_id","in",pids],
