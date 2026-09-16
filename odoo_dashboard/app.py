@@ -2187,32 +2187,51 @@ def fetch_all_data(codes_tuple, exact=False, need_branch=False,
 
                 loc_to_branch = {}
                 if roots:
-                    # Don't hand-roll parent_path string matching — that field
-                    # isn't coming back reliably from this Odoo instance over
-                    # XML-RPC, which is why EVERY branch (not just W10) was
-                    # showing 0: nothing ever matched, so nothing got assigned
-                    # to any root. Use Odoo's own "child_of" domain operator
-                    # instead — it resolves the location tree server-side and
-                    # doesn't depend on parent_path being readable at all.
-                    def _root_members(rid):
-                        try:
-                            _locs = _x(u,db,uid,ak,"stock.location","search_read",
-                                       [[["id","child_of",rid],
-                                         ["usage","=","internal"],
-                                         ["active","=",True]]],
-                                       {"fields":["id"],"limit":5000,"context":_ctx})
-                            return rid,[l["id"] for l in (_locs or [])]
-                        except Exception:
-                            return rid,[]
-                    _root_ids = list(roots.keys())
-                    with ThreadPoolExecutor(max_workers=8) as _rex:
-                        _rfuts = [_rex.submit(_root_members, rid) for rid in _root_ids]
-                        for _rf in as_completed(_rfuts):
-                            rid, _ids = _rf.result()
-                            for lid in _ids:
-                                # first root to claim a location wins (handles
-                                # any rare cross-branch overlap safely)
-                                loc_to_branch.setdefault(lid, rid)
+                    # Resolve every internal location to its warehouse root by
+                    # walking the REAL parent_id chain ourselves in memory,
+                    # instead of asking Odoo's "child_of" operator to do it
+                    # server-side. Two earlier approaches each had a blind
+                    # spot: parent_path string matching wasn't coming back
+                    # reliably over XML-RPC (caused every branch to show 0),
+                    # and child_of — while usually fine — still missed some
+                    # locations in practice (e.g. La Rouche's own branches
+                    # landing in "Unassigned" despite the location genuinely
+                    # sitting under a registered warehouse). Fetching every
+                    # location's parent_id ONCE and walking it by hand has no
+                    # dependency on how any particular Odoo domain operator
+                    # resolves company visibility or hierarchy edge cases.
+                    _all_locs_any = _x(u,db,uid,ak,"stock.location","search_read",
+                                        [[]],
+                                        {"fields":["id","parent_id"],"limit":50000,
+                                         "context":_ctx}) or []
+                    _parent_map = {}
+                    for _l in _all_locs_any:
+                        _pid = _l.get("parent_id")
+                        _parent_map[_l["id"]] = (_pid[0] if isinstance(_pid,list) and _pid else None)
+
+                    _root_id_set = set(rid for rid in roots.keys() if isinstance(rid,int))
+                    _resolve_cache = {}
+                    def _resolve_root(lid):
+                        if lid in _resolve_cache:
+                            return _resolve_cache[lid]
+                        seen_chain, cur = [], lid
+                        for _hop in range(50):  # generous depth guard
+                            if cur in _root_id_set:
+                                for c in seen_chain: _resolve_cache[c] = cur
+                                _resolve_cache[lid] = cur
+                                return cur
+                            seen_chain.append(cur)
+                            nxt = _parent_map.get(cur)
+                            if nxt is None or nxt == cur:
+                                break
+                            cur = nxt
+                        for c in seen_chain: _resolve_cache[c] = None
+                        return None
+
+                    for lid in _loc_ids_all:
+                        rid = _resolve_root(lid)
+                        if rid is not None:
+                            loc_to_branch[lid] = rid
 
                     # Some internal locations don't live under ANY registered
                     # warehouse root (orphaned locations, or a warehouse whose
