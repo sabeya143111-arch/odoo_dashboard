@@ -1078,11 +1078,23 @@ def parse_invoice_pdf_cached(file_bytes):
         text += (page.extract_text() or "") + "\n"
     if not text.strip():
         return []
-    raw = (_RE_BRACKET.findall(text)
-           + [m.group(1) for m in _RE_SR_LINE.finditer(text)]
-           + _RE_GENERAL.findall(text)
-           + _RE_DASH_MODEL.findall(text)
-           + _RE_MIXED.findall(text))
+    # Bracketed codes like "[DX0174-2]" are printed EXACTLY as the real model
+    # code on these invoices — trust them alone when present. Running the
+    # looser fallback patterns (_RE_GENERAL/_RE_DASH_MODEL/_RE_MIXED/_RE_SR_LINE)
+    # on top of them was picking up noise: the Order Number itself (e.g.
+    # "S34410" from "Order : S34410") matches the generic letter+digit
+    # pattern and got treated as a model code, and _RE_MIXED (which doesn't
+    # allow dashes) was truncating "DX0174-2" into a second, separate
+    # "DX0174" entry. Only fall back to the looser patterns when the invoice
+    # has no bracketed codes at all (a different invoice layout).
+    bracket_hits = _RE_BRACKET.findall(text)
+    if bracket_hits:
+        raw = bracket_hits
+    else:
+        raw = ([m.group(1) for m in _RE_SR_LINE.finditer(text)]
+               + _RE_GENERAL.findall(text)
+               + _RE_DASH_MODEL.findall(text)
+               + _RE_MIXED.findall(text))
     seen, out = set(), []
     seq = 1
     for c in raw:
